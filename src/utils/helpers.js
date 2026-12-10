@@ -120,6 +120,12 @@ export function esPami(pac) {
   return (pac.obraSocial || '').toLowerCase().includes('pami')
 }
 
+// ¿Le queda crédito de un pack de copagos/sesiones prepago? (particular, PAMI o
+// copago de obra social — todos comparten el mismo campo copagoPlan)
+export function tieneCreditoCopago(pac) {
+  return !!pac?.copagoPlan && (pac.copagoPlan.sesionesUsadas || 0) < pac.copagoPlan.sesionesTotal
+}
+
 // Saca acentos/diacríticos para comparar texto sin importar cómo se haya tipeado
 // (ej: "JERARQUICOS" sin acento vs "Jerárquicos" con acento deberían matchear)
 function sinAcentos(s) {

@@ -3,7 +3,7 @@ import { collection, query, where, getDocs, orderBy, doc, writeBatch, deleteDoc,
 import { db } from '../../firebase'
 import { useNavigate } from 'react-router-dom'
 import { useCache } from '../../context/AppCache'
-import { estadoPlan, diasHabilesRestantes, hoy, horaActual, necesitaToken } from '../../utils/helpers'
+import { estadoPlan, diasHabilesRestantes, hoy, horaActual, necesitaToken, esParticular, esPami, tieneCreditoCopago } from '../../utils/helpers'
 
 const ILupa = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -70,8 +70,10 @@ function AsistenciaBtn({ turno, onCambio, onEliminar }) {
   async function marcar(v) { if (loading) return; setLoading(true); await onCambio(turno, v); setLoading(false) }
   async function eliminar() { if (loading) return; setLoading(true); await onEliminar(turno); setLoading(false) }
   if (est === 'asistio') return (
-    <div className="row" style={{ gap: 4 }}>
+    <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
       <span className={turno.autorizado === false ? 'badge br' : 'badge bg'}>{turno.autorizado === false ? 'Sin autorizar' : 'Asistió'}</span>
+      {turno.pagadoConPack && <span className="badge bg">Pack</span>}
+      {turno.pagado === false && <span className="badge ba">Debe</span>}
       <button className="btn bs bsm" style={{ fontSize: 11, padding: '3px 7px' }} onClick={eliminar} disabled={loading}>✕</button>
     </div>
   )
@@ -193,13 +195,24 @@ export default function Turnos() {
     try {
       const pac = mapaP[turno.pacienteId]
       const batch = writeBatch(db)
-      // Sin plan cargado: la sesión queda marcada como no autorizada (se descuenta al cargar el plan)
       const turnoData = { asistencia: nuevoEst, asistenciaTs: serverTimestamp() }
       // El turno puede tener una hora de agenda distinta a cuándo se marca la asistencia
       // realmente (ej: turno de las 10hs pero se carga la asistencia a la tarde) — guardamos
       // la hora real en que se marcó para que los reportes de mañana/tarde usen esa, no la agendada
       if (nuevoEst === 'asistio') turnoData.horaAsistencia = horaActual()
-      if (!pac?.plan) turnoData.autorizado = nuevoEst === 'asistio' ? false : null
+
+      // Particular/PAMI (sin plan de obra social): si tiene crédito de un pack cargado,
+      // la sesión se paga sola con eso, igual que si se registrara desde la ficha del
+      // paciente — antes esto no se tenía en cuenta acá y la sesión quedaba "flotando",
+      // sin descontar el pack ni figurar como deuda
+      const sinPlanObraSocial = !pac?.plan
+      const usaPack = sinPlanObraSocial && nuevoEst === 'asistio' && tieneCreditoCopago(pac)
+      if (sinPlanObraSocial && !usaPack) {
+        if (esParticular(pac) || esPami(pac)) turnoData.pagado = nuevoEst === 'asistio' ? false : null
+        else turnoData.autorizado = nuevoEst === 'asistio' ? false : null
+      }
+      if (usaPack) { turnoData.pagado = true; turnoData.pagadoConPack = true }
+
       batch.update(doc(db,'turnos',turno.id), turnoData)
       if (nuevoEst === 'asistio' && pac?.plan) {
         const n = (pac.plan.sesionesUsadas || 0) + 1
@@ -213,11 +226,26 @@ export default function Turnos() {
         await batch.commit()
         setMapaP(p => ({ ...p, [turno.pacienteId]: { ...pac, plan: { ...pac.plan, sesionesUsadas: n } } }))
         invalidarPacs()
+      } else if (usaPack) {
+        const n = (pac.copagoPlan.sesionesUsadas || 0) + 1
+        batch.update(doc(db,'pacientes',turno.pacienteId), { 'copagoPlan.sesionesUsadas': n })
+        await batch.commit()
+        setMapaP(p => ({ ...p, [turno.pacienteId]: { ...pac, copagoPlan: { ...pac.copagoPlan, sesionesUsadas: n } } }))
+        invalidarPacs()
+      } else if (nuevoEst === 'pendiente' && turno.pagadoConPack && pac?.copagoPlan) {
+        const n = Math.max(0, (pac.copagoPlan.sesionesUsadas || 0) - 1)
+        batch.update(doc(db,'pacientes',turno.pacienteId), { 'copagoPlan.sesionesUsadas': n })
+        await batch.commit()
+        setMapaP(p => ({ ...p, [turno.pacienteId]: { ...pac, copagoPlan: { ...pac.copagoPlan, sesionesUsadas: n } } }))
+        invalidarPacs()
       } else {
         await batch.commit()
       }
       setTurnos(prev => prev.map(t => t.id === turno.id
-        ? { ...t, asistencia: nuevoEst, ...(turnoData.horaAsistencia ? { horaAsistencia: turnoData.horaAsistencia } : {}), ...(!pac?.plan ? { autorizado: nuevoEst === 'asistio' ? false : null } : {}) }
+        ? { ...t, asistencia: nuevoEst,
+            ...(turnoData.horaAsistencia ? { horaAsistencia: turnoData.horaAsistencia } : {}),
+            ...('autorizado' in turnoData ? { autorizado: turnoData.autorizado } : {}),
+            ...('pagado' in turnoData ? { pagado: turnoData.pagado, pagadoConPack: turnoData.pagadoConPack } : {}) }
         : t
       ))
     } catch(err) { console.error(err); alert('Error al actualizar') }
@@ -238,6 +266,14 @@ export default function Turnos() {
         batch.update(doc(db,'pacientes',turno.pacienteId), { 'plan.sesionesUsadas': n })
         await batch.commit()
         setMapaP(p => ({ ...p, [turno.pacienteId]: { ...pac, plan: { ...pac.plan, sesionesUsadas: n } } }))
+        invalidarPacs()
+      } else if (turno.pagadoConPack && pac?.copagoPlan) {
+        const n = Math.max(0, (pac.copagoPlan.sesionesUsadas || 0) - 1)
+        const batch = writeBatch(db)
+        batch.delete(doc(db,'turnos',turno.id))
+        batch.update(doc(db,'pacientes',turno.pacienteId), { 'copagoPlan.sesionesUsadas': n })
+        await batch.commit()
+        setMapaP(p => ({ ...p, [turno.pacienteId]: { ...pac, copagoPlan: { ...pac.copagoPlan, sesionesUsadas: n } } }))
         invalidarPacs()
       } else {
         await deleteDoc(doc(db,'turnos',turno.id))
