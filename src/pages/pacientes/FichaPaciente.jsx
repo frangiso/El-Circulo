@@ -4,12 +4,7 @@ import { db } from '../../firebase'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useCache } from '../../context/AppCache'
 import { useAuth } from '../../context/AuthContext'
-import { estadoPlan, diasHabilesRestantes, hoy, horaActual, mesActual, fmtMonto, esParticular as esPacienteParticular, requiereCopago as requiereCopagoFn, esPami as esPacientePami, escribirLog, necesitaToken } from '../../utils/helpers'
-
-// ¿Le queda crédito de un pack de copagos prepago?
-function tieneCreditoCopago(pac) {
-  return !!pac?.copagoPlan && (pac.copagoPlan.sesionesUsadas || 0) < pac.copagoPlan.sesionesTotal
-}
+import { estadoPlan, diasHabilesRestantes, hoy, horaActual, mesActual, fmtMonto, esParticular as esPacienteParticular, requiereCopago as requiereCopagoFn, esPami as esPacientePami, escribirLog, necesitaToken, tieneCreditoCopago } from '../../utils/helpers'
 
 // Agrega un movimiento de entrada a la caja del mes actual (crea el doc si no existe)
 async function agregarMovimientoCaja(mov) {
