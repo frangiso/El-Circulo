@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { doc, getDoc, setDoc, collection, query, where, getDocs, orderBy, updateDoc, writeBatch, deleteDoc, addDoc, arrayUnion, serverTimestamp } from 'firebase/firestore'
 import { db } from '../../firebase'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -141,13 +141,20 @@ function ModalPack({ onConfirmar, onCancelar }) {
   const [medioPago, setMedioPago] = useState('efectivo')
   const [transferenciaA, setTransferenciaA] = useState('')
   const [saving, setSaving] = useState(false)
+  const enviandoRef = useRef(false)
 
   async function confirmar() {
     if (!sesiones || parseInt(sesiones) <= 0) return alert('Ingresá la cantidad de sesiones')
     if (!monto || parseFloat(monto) <= 0) return alert('Ingresá el monto total')
     if (medioPago === 'transferencia' && !transferenciaA.trim()) return alert('Ingresá a nombre de quién se transfirió')
+    // Guarda sincrónica contra doble click/doble tap (ver mismo patrón en NuevoPaciente):
+    // "saving" recién se refleja en el próximo render, y antes de eso un segundo
+    // tap todavía ve el botón habilitado — sin esto, un pack se puede cargar duplicado
+    if (enviandoRef.current) return
+    enviandoRef.current = true
     setSaving(true)
     await onConfirmar(parseInt(sesiones), parseFloat(monto), medioPago, medioPago === 'transferencia' ? transferenciaA.trim() : null)
+    enviandoRef.current = false
     setSaving(false)
   }
 
@@ -184,6 +191,53 @@ function ModalPack({ onConfirmar, onCancelar }) {
         <div className="re">
           <button type="button" className="btn bs" onClick={onCancelar} disabled={saving}>Cancelar</button>
           <button type="button" className="btn bp" onClick={confirmar} disabled={saving}>{saving ? 'Guardando...' : 'Guardar pack'}</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// Modal para corregir a mano el total/usadas de un pack ya cargado — por si quedó mal
+// por un doble click al cargarlo, o por cualquier otro motivo. No genera movimiento en
+// Caja (eso ya se cargó cuando se creó el pack): solo corrige los números.
+function ModalEditarPack({ plan, onConfirmar, onCancelar }) {
+  const [total, setTotal] = useState(String(plan.sesionesTotal ?? ''))
+  const [usadas, setUsadas] = useState(String(plan.sesionesUsadas ?? 0))
+  const [saving, setSaving] = useState(false)
+  const enviandoRef = useRef(false)
+
+  async function confirmar() {
+    const t = parseInt(total), u = parseInt(usadas)
+    if (isNaN(t) || t < 0) return alert('Ingresá el total de sesiones')
+    if (isNaN(u) || u < 0) return alert('Ingresá las sesiones usadas')
+    if (enviandoRef.current) return
+    enviandoRef.current = true
+    setSaving(true)
+    await onConfirmar(t, u)
+    enviandoRef.current = false
+    setSaving(false)
+  }
+
+  return (
+    <div className="mo" onClick={e => { if (e.target === e.currentTarget) onCancelar() }}>
+      <div className="mc">
+        <div className="mt" style={{ marginBottom: 6 }}>Corregir pack</div>
+        <div style={{ fontSize: 12, color: '#888', marginBottom: 14 }}>
+          Corrige directamente los números del pack (por ejemplo si quedó duplicado). No genera ni modifica ningún movimiento en Caja.
+        </div>
+        <div className="fg" style={{ marginBottom: 14 }}>
+          <div className="ff">
+            <label>Total de sesiones *</label>
+            <input type="number" min="0" value={total} onChange={e => setTotal(e.target.value)} autoFocus />
+          </div>
+          <div className="ff">
+            <label>Sesiones usadas *</label>
+            <input type="number" min="0" value={usadas} onChange={e => setUsadas(e.target.value)} />
+          </div>
+        </div>
+        <div className="re">
+          <button type="button" className="btn bs" onClick={onCancelar} disabled={saving}>Cancelar</button>
+          <button type="button" className="btn bp" onClick={confirmar} disabled={saving}>{saving ? 'Guardando...' : 'Guardar'}</button>
         </div>
       </div>
     </div>
@@ -384,6 +438,7 @@ export default function FichaPaciente() {
   const [fechaRegistro, setFechaRegistro] = useState(hoy())
   const [modalPago, setModalPago] = useState(false)
   const [modalPack, setModalPack] = useState(false)
+  const [modalEditarPack, setModalEditarPack] = useState(false)
   const [senasActivas, setSenasActivas] = useState([])
 
   useEffect(() => {
@@ -788,6 +843,18 @@ export default function FichaPaciente() {
     } catch(err) { console.error(err); alert('Error al guardar el pack'); return null }
   }
 
+  // Corrige a mano el total/usadas del pack — no toca Caja, solo el número guardado
+  async function editarPack(nuevoTotal, nuevoUsadas) {
+    try {
+      const nuevoPlan = { ...pac.copagoPlan, sesionesTotal: nuevoTotal, sesionesUsadas: nuevoUsadas }
+      await updateDoc(doc(db,'pacientes',id), { copagoPlan: nuevoPlan })
+      await escribirLog(user.uid, `${perfil.apellido} ${perfil.nombre}`, 'Corrigió pack de copagos',
+        `${pac.apellido} ${pac.nombre} — ahora ${nuevoUsadas}/${nuevoTotal}`)
+      setPac(prev => ({ ...prev, copagoPlan: nuevoPlan }))
+      setModalEditarPack(false)
+    } catch(err) { console.error(err); alert('Error al guardar') }
+  }
+
   // Registra una sesión de un paciente PAMI — funciona como particular (sin plan,
   // nunca se archiva) pero siempre se paga consumiendo un pack prepago de sesiones.
   // Si no queda crédito en el pack, primero pide cargar uno nuevo (de la cantidad que sea).
@@ -960,6 +1027,9 @@ export default function FichaPaciente() {
       {modalPack && (
         <ModalPack onConfirmar={modoRegistro === 'pami' ? cargarPackYRegistrarPami : cargarPackCopago} onCancelar={() => setModalPack(false)} />
       )}
+      {modalEditarPack && (
+        <ModalEditarPack plan={pac.copagoPlan} onConfirmar={editarPack} onCancelar={() => setModalEditarPack(false)} />
+      )}
 
       <div className="row" style={{ marginBottom: 20 }}>
         <button className="btn bs bsm" onClick={() => navigate('/pacientes')}>← Volver</button>
@@ -1020,7 +1090,10 @@ export default function FichaPaciente() {
             <>
               <div className="row" style={{ justifyContent:'space-between', marginBottom:6 }}>
                 <div style={{ fontSize:12, color:'#888', fontWeight:600 }}>Pack de sesiones prepagas</div>
-                <button className="btn bs bsm" onClick={() => setModalPack(true)}>+ Cargar pack</button>
+                <div className="row" style={{ gap:4 }}>
+                  {pac.copagoPlan && <button className="btn bs bsm" onClick={() => setModalEditarPack(true)}>Editar</button>}
+                  <button className="btn bs bsm" onClick={() => setModalPack(true)}>+ Cargar pack</button>
+                </div>
               </div>
               {pac.copagoPlan ? (
                 <div style={{ fontSize:13, marginBottom:10 }}>
@@ -1047,7 +1120,10 @@ export default function FichaPaciente() {
             <>
               <div className="row" style={{ justifyContent:'space-between', marginBottom:6 }}>
                 <div style={{ fontSize:12, color:'#888', fontWeight:600 }}>Pack de sesiones prepagas</div>
-                <button className="btn bs bsm" onClick={() => { setModoRegistro('pack'); setModalPack(true) }}>+ Cargar pack</button>
+                <div className="row" style={{ gap:4 }}>
+                  {pac.copagoPlan && <button className="btn bs bsm" onClick={() => setModalEditarPack(true)}>Editar</button>}
+                  <button className="btn bs bsm" onClick={() => { setModoRegistro('pack'); setModalPack(true) }}>+ Cargar pack</button>
+                </div>
               </div>
               {pac.copagoPlan ? (
                 <div style={{ fontSize:13 }}>
@@ -1104,7 +1180,10 @@ export default function FichaPaciente() {
                 <div style={{ marginTop:14, paddingTop:14, borderTop:'1px solid #eee' }}>
                   <div className="row" style={{ justifyContent:'space-between', marginBottom:6 }}>
                     <div style={{ fontSize:12, color:'#888', fontWeight:600 }}>Copagos</div>
-                    <button className="btn bs bsm" onClick={() => setModalPack(true)}>+ Cargar pack</button>
+                    <div className="row" style={{ gap:4 }}>
+                      {pac.copagoPlan && <button className="btn bs bsm" onClick={() => setModalEditarPack(true)}>Editar</button>}
+                      <button className="btn bs bsm" onClick={() => setModalPack(true)}>+ Cargar pack</button>
+                    </div>
                   </div>
                   {pac.copagoPlan && (
                     <div style={{ fontSize:13, marginBottom:8 }}>
